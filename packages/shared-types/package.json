@@ -18,6 +18,7 @@
   },
   "devDependencies": {
     "@peerdrop/typescript-config": "workspace:*",
-    "@peerdrop/eslint-config": "workspace:*"
+    "@peerdrop/eslint-config": "workspace:*",
+    "@peerdrop/shared-events": "workspace:*"
   }
 }

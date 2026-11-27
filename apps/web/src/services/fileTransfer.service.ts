@@ -3,6 +3,7 @@ import type {
   FileChunkMessage,
   FileEndMessage,
   FileStartMessage,
+  FileCompleteMessage,
   FileTransferMessage,
 } from "@peerdrop/shared-types";
 import type { WebRTCService } from "./webrtc.service";
@@ -16,11 +17,19 @@ interface IncomingTransfer {
   receivedChunks: Array<Blob | undefined>;
 }
 
+type PendingAcknowledgement = {
+  transferId: string;
+  resolve: () => void;
+  reject: (error: Error) => void;
+};
+
 export class FileTransferService {
   private webRtcService: WebRTCService;
 
   private incomingTransfer: IncomingTransfer | null = null;
   private pendingChunkIndex: number | null = null;
+
+  private pendingAcknowledgement: PendingAcknowledgement | null = null;
 
   constructor(webRTCService: WebRTCService) {
     this.webRtcService = webRTCService;
@@ -74,9 +83,26 @@ export class FileTransferService {
       transferId,
     };
 
-    await this.sendControlMessage(fileEndMessage);
+    const acknowledgementPromise = this.waitForAcknowledgement(transferId);
 
-    console.log("[FILE] All file data enqueued.", file.name);
+    try {
+      await Promise.all([
+        this.sendControlMessage(fileEndMessage),
+        acknowledgementPromise,
+      ]);
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+
+      const pending = this.pendingAcknowledgement;
+
+      if (pending?.transferId === transferId) {
+        pending.reject(failure);
+      }
+
+      throw failure;
+    }
+
+    console.log("[FILE] Receiver confirmed transfer completion.", file.name);
   }
 
   private sendControlMessage(message: FileTransferMessage): Promise<void> {
@@ -121,7 +147,13 @@ export class FileTransferService {
         this.handleFileChunk(message);
         break;
       case FileTransferEvents.FILE_END:
-        this.handleFileEnd(message);
+        void this.handleFileEnd(message).catch((error: unknown) => {
+          console.error("[FILE] Failed to process FILE_END:", error);
+        });
+        break;
+
+      case FileTransferEvents.FILE_COMPLETE:
+        this.handleFileComplete(message);
         break;
 
       default:
@@ -218,7 +250,7 @@ export class FileTransferService {
     );
   }
 
-  private handleFileEnd(message: FileEndMessage): void {
+  private async handleFileEnd(message: FileEndMessage): Promise<void> {
     const transfer = this.incomingTransfer;
 
     if (!transfer) {
@@ -230,6 +262,11 @@ export class FileTransferService {
       console.error("[FILE] FILE_END belongs to another transfer.");
       return;
     }
+
+    const fileCompleteMessage: FileCompleteMessage = {
+      type: FileTransferEvents.FILE_COMPLETE,
+      transferId: transfer.transferId,
+    };
 
     if (this.pendingChunkIndex !== null) {
       console.error("[FILE] FILE_END received while waiting for binary chunk.");
@@ -270,10 +307,19 @@ export class FileTransferService {
       type: fileBlob.type,
     });
 
-    this.downloadFile(fileBlob, transfer.fileName);
+    try {
+      this.downloadFile(fileBlob, transfer.fileName);
 
-    this.incomingTransfer = null;
-    this.pendingChunkIndex = null;
+      await this.sendControlMessage(fileCompleteMessage);
+
+      console.log(
+        "[FILE] Sent FILE_COMPLETE acknowledgement:",
+        transfer.transferId,
+      );
+    } finally {
+      this.incomingTransfer = null;
+      this.pendingChunkIndex = null;
+    }
   }
 
   private downloadFile(blob: Blob, fileName: string): void {
@@ -292,4 +338,69 @@ export class FileTransferService {
 
     console.log("[FILE] Download triggered:", fileName);
   }
+
+  private waitForAcknowledgement(
+    transferId: string,
+    timeoutMs: number = 30_000,
+  ): Promise<void> {
+    if (this.pendingAcknowledgement) {
+      return Promise.reject(
+        new Error("Another acknowledgement is already pending."),
+      );
+    }
+
+    return new Promise((resolve, reject) => {
+      const timeoutId = setTimeout(() => {
+        const pending = this.pendingAcknowledgement;
+
+        if (!pending || pending.transferId !== transferId) {
+          return;
+        }
+
+        pending.reject(
+          new Error(`Timed out waiting for FILE_COMPLETE: ${transferId}`),
+        );
+      }, timeoutMs);
+
+      this.pendingAcknowledgement = {
+        transferId,
+
+        resolve: () => {
+          clearTimeout(timeoutId);
+          this.pendingAcknowledgement = null;
+          resolve();
+        },
+
+        reject: (error: Error) => {
+          clearTimeout(timeoutId);
+          this.pendingAcknowledgement = null;
+          reject(error);
+        },
+      };
+    });
+  }
+
+  private handleFileComplete(message: FileCompleteMessage) {
+    const pending = this.pendingAcknowledgement;
+
+    if (!pending) {
+      console.warn("[FILE] Received unexpected FILE_COMPLETE:", message);
+      return;
+    }
+
+    if (pending.transferId !== message.transferId) {
+      console.warn("[FILE] FILE_COMPLETE belongs to a different transfer.", {
+        expected: pending.transferId,
+        received: message.transferId,
+      });
+
+      return;
+    }
+
+    pending.resolve();
+
+    console.log("[FILE] Transfer completion acknowledged:", message.transferId);
+  }
 }
+
+// reject the acknowledgement promise when datachannel closes or disconnects
